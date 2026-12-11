@@ -32,7 +32,7 @@ jobs:
         env:
           SCRAPER_NAME: "Supercoco"
           SCRAPER_ID: "supercoco_full"
-          STORE_URL: "https://www.supercoco.com.ar"
+          STORE_URL: "https://supercoco.com.ar/"
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
