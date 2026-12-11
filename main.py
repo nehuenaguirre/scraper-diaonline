@@ -1,4 +1,5 @@
 import asyncio
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -9,7 +10,6 @@ import re
 import time
 import traceback
 from typing import Any, Dict, List, Optional, Set, Tuple
-import unicodedata
 from urllib.parse import quote, urlencode, urlparse
 
 from alerta_telegram import enviar_alerta, escapar_html
@@ -21,9 +21,8 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%H:%M:%S",
 )
-log = logging.getLogger("diaonline")
+log = logging.getLogger("vtex-scraper")
 
-STORE_URL = "https://diaonline.supermercadosdia.com.ar"
 PAGE_SIZE = 50
 VTEX_HARD_LIMIT = 2500
 AR_TZ = timezone(timedelta(hours=-3))
@@ -43,6 +42,11 @@ def formato_duracion(segundos: float) -> str:
     if hrs > 0:
         return f"{hrs}h {mins}m {secs}s"
     return f"{mins}m {secs}s"
+
+
+def formato_pesos(valor: float) -> str:
+    entero = f"{valor:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    return f"${entero}"
 
 
 def normalize_category_input(raw: str) -> str:
@@ -109,82 +113,118 @@ def find_matching_subtrees(
     return matches
 
 
-def to_db_row(parsed: Dict[str, Any]) -> Dict[str, Any]:
+def to_catalogo_row(parsed: Dict[str, Any]) -> Dict[str, Any]:
+    """Solo los 6 campos solicitados para la base completa."""
+    return {
+        "ean": parsed["ean"],
+        "nombre": parsed["name"],
+        "marca": parsed["brand"],
+        "cat1": parsed["categoryLevel1"],
+        "cat2": parsed["categoryLevel2"],
+        "cat3": parsed["categoryLevel3"],
+    }
+
+
+def to_valido_row(parsed: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "store_url": parsed["storeUrl"],
         "product_id": parsed["productId"],
         "sku_id": parsed["skuId"],
         "ean": parsed["ean"],
-        "reference_code": parsed["referenceCode"],
-        "name": parsed["name"],
-        "brand": parsed["brand"],
+        "nombre": parsed["name"],
+        "marca": parsed["brand"],
+        "cat1": parsed["categoryLevel1"],
+        "cat2": parsed["categoryLevel2"],
+        "cat3": parsed["categoryLevel3"],
         "price": parsed["price"],
         "list_price": parsed["listPrice"],
         "discount_percent": parsed["discountPercent"],
         "price_per_unit": parsed["pricePerUnit"],
         "measurement_unit": parsed["measurementUnit"],
-        "unit_multiplier": parsed["unitMultiplier"],
         "in_stock": parsed["inStock"],
         "available_quantity": parsed["availableQuantity"],
-        "category_level_1": parsed["categoryLevel1"],
-        "category_level_2": parsed["categoryLevel2"],
-        "category_level_3": parsed["categoryLevel3"],
-        "category_path": parsed["categoryPath"],
-        "seller_name": parsed["sellerName"],
-        "is_marketplace": parsed["isMarketplace"],
         "promotions": parsed["promotions"],
         "url": parsed["url"],
         "image": parsed["image"],
-        "query_context": parsed["queryContext"],
         "scraped_at": parsed["scrapedAt"],
     }
 
 
 class SupabaseClient:
-    def __init__(self, session: AsyncSession, url: str, key: str) -> None:
+    def __init__(self, session: AsyncSession, url: str, key: str, store_url: str) -> None:
         self.session = session
+        self.store_url = store_url
         clean_key = key.strip()
         self.base_url = url.strip().rstrip("/")
         self.headers = {
             "apikey": clean_key,
             "Content-Type": "application/json",
-            "User-Agent": "DiaonlineScraper/1.0",
+            "User-Agent": "VtexScraper/2.0",
         }
-        # Solo agregar Authorization Bearer si es una clave JWT legacy (eyJ...)
         if clean_key.startswith("eyJ"):
             self.headers["Authorization"] = f"Bearer {clean_key}"
 
-    async def get_existing_product_ids(self, product_ids: List[str]) -> Set[str]:
-        """Consulta cuáles product_id ya existen en Supabase para contar los nuevos con exactitud."""
-        clean_ids = [re.sub(r"[^a-zA-Z0-9_-]", "", pid) for pid in product_ids if pid]
-        if not clean_ids:
-            return set()
-
-        ids_csv = ",".join(clean_ids)
-        encoded_store = quote(STORE_URL, safe="")
-        endpoint = (
-            f"{self.base_url}/rest/v1/diaonline_productos"
-            f"?store_url=eq.{encoded_store}&product_id=in.({ids_csv})&select=product_id"
-        )
-        resp = await self.session.get(endpoint, headers=self.headers)
-        if resp.status_code == 200:
-            return {str(row["product_id"]) for row in resp.json()}
-        return set()
-
-    async def upsert_products(self, rows: List[Dict[str, Any]]) -> None:
-        if not rows:
+    async def _post_with_retry(self, endpoint: str, payload: Any, prefer: str = "return=minimal") -> None:
+        if not payload:
             return
-        endpoint = f"{self.base_url}/rest/v1/diaonline_productos?on_conflict=store_url,product_id"
-        headers = {**self.headers, "Prefer": "resolution=merge-duplicates,return=minimal"}
-
+        headers = {**self.headers, "Prefer": prefer}
         for attempt in range(1, 4):
-            resp = await self.session.post(endpoint, headers=headers, json=rows)
+            resp = await self.session.post(endpoint, headers=headers, json=payload)
             if resp.status_code in (200, 201, 204):
                 return
-            log.warning(f"Supabase upsert HTTP {resp.status_code} (intento {attempt}/3): {resp.text[:200]}")
+            log.warning(f"Supabase POST HTTP {resp.status_code} (intento {attempt}/3): {resp.text[:200]}")
             await asyncio.sleep(1.5 * attempt)
+        raise RuntimeError(f"Fallo persistente al escribir en Supabase ({endpoint}).")
 
-        raise RuntimeError(f"Fallo persistente al guardar lote en Supabase (HTTP {resp.status_code}).")
+    async def upsert_catalogo_completo(self, rows: List[Dict[str, Any]]) -> None:
+        endpoint = f"{self.base_url}/rest/v1/catalogo_completo?on_conflict=ean"
+        await self._post_with_retry(endpoint, rows, prefer="resolution=merge-duplicates,return=minimal")
+
+    async def get_existing_valid_prices(self, product_ids: List[str]) -> Dict[str, float]:
+        """Devuelve {product_id: price} de los productos que ya existen en productos_validos."""
+        clean_ids = [re.sub(r"[^a-zA-Z0-9_-]", "", pid) for pid in product_ids if pid]
+        if not clean_ids:
+            return {}
+
+        encoded_store = quote(self.store_url, safe="")
+        existing: Dict[str, float] = {}
+
+        for i in range(0, len(clean_ids), 100):
+            chunk = clean_ids[i : i + 100]
+            ids_csv = ",".join(chunk)
+            endpoint = (
+                f"{self.base_url}/rest/v1/productos_validos"
+                f"?store_url=eq.{encoded_store}&product_id=in.({ids_csv})&select=product_id,price"
+            )
+            resp = await self.session.get(endpoint, headers=self.headers)
+            if resp.status_code == 200:
+                for row in resp.json():
+                    if row.get("price") is not None:
+                        existing[str(row["product_id"])] = float(row["price"])
+        return existing
+
+    async def upsert_productos_validos(self, rows: List[Dict[str, Any]]) -> None:
+        endpoint = f"{self.base_url}/rest/v1/productos_validos?on_conflict=store_url,product_id"
+        await self._post_with_retry(endpoint, rows, prefer="resolution=merge-duplicates,return=minimal")
+
+    async def insert_historial_precios(self, changes: List[Dict[str, Any]]) -> None:
+        endpoint = f"{self.base_url}/rest/v1/historial_precios"
+        await self._post_with_retry(endpoint, changes, prefer="return=minimal")
+
+    async def get_today_price_changes(self, start_of_day_utc_iso: str) -> List[Dict[str, Any]]:
+        encoded_store = quote(self.store_url, safe="")
+        encoded_ts = quote(start_of_day_utc_iso, safe="")
+        endpoint = (
+            f"{self.base_url}/rest/v1/historial_precios"
+            f"?store_url=eq.{encoded_store}&fecha_cambio=gte.{encoded_ts}"
+            f"&select=cat1,cat2,tipo_cambio,variacion_pct,diferencia,nombre,precio_anterior,precio_nuevo"
+        )
+        headers = {**self.headers, "Range": "0-9999"}
+        resp = await self.session.get(endpoint, headers=headers)
+        if resp.status_code in (200, 206):
+            return resp.json()
+        log.warning(f"No se pudo leer historial_precios del día: HTTP {resp.status_code}")
+        return []
 
     async def get_cycle_state(self, scraper_id: str, today_str: str) -> Tuple[Set[str], bool]:
         endpoint = f"{self.base_url}/rest/v1/scraper_state?scraper_id=eq.{scraper_id}&select=*"
@@ -206,7 +246,6 @@ class SupabaseClient:
         is_complete: bool,
     ) -> None:
         endpoint = f"{self.base_url}/rest/v1/scraper_state?on_conflict=scraper_id"
-        headers = {**self.headers, "Prefer": "resolution=merge-duplicates,return=minimal"}
         payload = {
             "scraper_id": scraper_id,
             "cycle_date": today_str,
@@ -214,50 +253,61 @@ class SupabaseClient:
             "is_complete": is_complete,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
-        resp = await self.session.post(endpoint, headers=headers, json=payload)
-        if resp.status_code not in (200, 201, 204):
-            log.warning(f"No se pudo guardar scraper_state: HTTP {resp.status_code}")
+        await self._post_with_retry(endpoint, payload, prefer="resolution=merge-duplicates,return=minimal")
 
 
-class DiaonlineScraperEngine:
+class VtexDualScraperEngine:
     def __init__(
         self,
         session: AsyncSession,
         db: SupabaseClient,
+        store_url: str,
+        scraper_id: str,
         scraper_name: str,
         proxy_url: Optional[str],
         semaphore: asyncio.Semaphore,
         max_concurrency: int,
-        only_in_stock: bool,
         max_items: int,
         max_run_seconds: int,
+        min_price_change_pct: float,
     ) -> None:
         self.session = session
         self.db = db
+        self.store_url = store_url.rstrip("/")
+        self.scraper_id = scraper_id
         self.scraper_name = scraper_name
         self.proxy_url = proxy_url
         self.semaphore = semaphore
         self.max_concurrency = max_concurrency
-        self.only_in_stock = only_in_stock
         self.max_items = max_items
         self.max_run_seconds = max_run_seconds
+        self.min_price_change_pct = min_price_change_pct
         self.start_monotonic = time.monotonic()
 
-        self.seen_keys: Set[str] = set()
-        self.new_count = 0
-        self.updated_count = 0
+        self.seen_product_ids: Set[str] = set()
+        self.seen_eans: Set[str] = set()
+
+        # Contadores base completa
+        self.catalogo_saved_count = 0
+        self.sin_ean_count = 0
+
+        # Contadores base válidos y precios
+        self.valid_new_count = 0
+        self.valid_updated_count = 0
+        self.price_changes: List[Dict[str, Any]] = []
         self.http_errors = 0
+
         self.push_lock = asyncio.Lock()
 
     @property
-    def total_saved(self) -> int:
-        return self.new_count + self.updated_count
+    def total_valid_saved(self) -> int:
+        return self.valid_new_count + self.valid_updated_count
 
     def time_budget_exceeded(self) -> bool:
         return self.max_run_seconds > 0 and (time.monotonic() - self.start_monotonic) >= self.max_run_seconds
 
     def limit_reached(self) -> bool:
-        return (self.max_items > 0 and self.total_saved >= self.max_items) or self.time_budget_exceeded()
+        return (self.max_items > 0 and self.total_valid_saved >= self.max_items) or self.time_budget_exceeded()
 
     async def request_json(
         self,
@@ -265,8 +315,8 @@ class DiaonlineScraperEngine:
         params: Optional[Dict[str, Any]] = None,
         retries: int = 4,
     ) -> Tuple[Any, Optional[int]]:
-        request_url = build_encoded_url(f"{STORE_URL}{endpoint}", params)
-        headers = build_headers(STORE_URL)
+        request_url = build_encoded_url(f"{self.store_url}{endpoint}", params)
+        headers = build_headers(self.store_url)
         proxies = {"http": self.proxy_url, "https": self.proxy_url} if self.proxy_url else None
 
         for attempt in range(1, retries + 1):
@@ -319,42 +369,96 @@ class DiaonlineScraperEngine:
             return 0
 
         async with self.push_lock:
-            batch_to_push: List[Dict[str, Any]] = []
+            catalogo_by_ean: Dict[str, Dict[str, Any]] = {}
+            validos_batch: List[Dict[str, Any]] = []
 
             for raw in raw_products:
                 parsed = parse_vtex_product(
                     raw,
-                    store_url=STORE_URL,
+                    store_url=self.store_url,
                     query_context=query_context,
                     include_raw=False,
                 )
                 if not parsed:
                     continue
-                if self.only_in_stock and not parsed["inStock"]:
+
+                pid = parsed["productId"]
+                if pid in self.seen_product_ids:
                     continue
+                self.seen_product_ids.add(pid)
 
-                dedup_key = parsed["productId"]
-                if dedup_key in self.seen_keys:
-                    continue
+                # --- FLUJO 1: Base completa (todos los productos con EAN, sin importar stock/precio) ---
+                ean = (parsed.get("ean") or "").strip()
+                if ean:
+                    if ean not in self.seen_eans:
+                        self.seen_eans.add(ean)
+                        catalogo_by_ean[ean] = to_catalogo_row(parsed)
+                else:
+                    self.sin_ean_count += 1
 
-                self.seen_keys.add(dedup_key)
-                batch_to_push.append(to_db_row(parsed))
+                # --- FLUJO 2: Base de válidos (únicamente con precio > 0 y en stock) ---
+                price = parsed.get("price")
+                if parsed.get("inStock") and price is not None and price > 0:
+                    if self.max_items <= 0 or (self.total_valid_saved + len(validos_batch)) < self.max_items:
+                        validos_batch.append(to_valido_row(parsed))
 
-                if self.max_items > 0 and (self.total_saved + len(batch_to_push)) >= self.max_items:
-                    break
+            # Guardar Flujo 1 en catalogo_completo
+            if catalogo_by_ean:
+                catalogo_rows = list(catalogo_by_ean.values())
+                await self.db.upsert_catalogo_completo(catalogo_rows)
+                self.catalogo_saved_count += len(catalogo_rows)
 
-            if batch_to_push:
-                existing_ids = await self.db.get_existing_product_ids(
-                    [r["product_id"] for r in batch_to_push]
+            # Detectar cambios de precio y guardar Flujo 2 en productos_validos + historial_precios
+            if validos_batch:
+                existing_prices = await self.db.get_existing_valid_prices(
+                    [r["product_id"] for r in validos_batch]
                 )
-                nuevos = sum(1 for r in batch_to_push if r["product_id"] not in existing_ids)
-                actualizados = len(batch_to_push) - nuevos
 
-                await self.db.upsert_products(batch_to_push)
-                self.new_count += nuevos
-                self.updated_count += actualizados
+                nuevos = 0
+                actualizados = 0
+                cambios_lote: List[Dict[str, Any]] = []
+                ahora_iso = datetime.now(timezone.utc).isoformat()
 
-            return len(batch_to_push)
+                for row in validos_batch:
+                    pid = row["product_id"]
+                    new_price = round(float(row["price"]), 2)
+
+                    if pid not in existing_prices:
+                        nuevos += 1
+                    else:
+                        actualizados += 1
+                        old_price = round(float(existing_prices[pid]), 2)
+                        if old_price > 0 and new_price != old_price:
+                            diff = round(new_price - old_price, 2)
+                            pct = round((diff / old_price) * 100.0, 2)
+                            if abs(pct) >= self.min_price_change_pct:
+                                change_record = {
+                                    "store_url": self.store_url,
+                                    "product_id": pid,
+                                    "ean": row["ean"],
+                                    "nombre": row["nombre"],
+                                    "marca": row["marca"],
+                                    "cat1": row["cat1"],
+                                    "cat2": row["cat2"],
+                                    "cat3": row["cat3"],
+                                    "precio_anterior": old_price,
+                                    "precio_nuevo": new_price,
+                                    "diferencia": diff,
+                                    "variacion_pct": pct,
+                                    "tipo_cambio": "AUMENTO" if diff > 0 else "BAJA",
+                                    "fecha_cambio": ahora_iso,
+                                }
+                                cambios_lote.append(change_record)
+
+                if cambios_lote:
+                    await self.db.insert_historial_precios(cambios_lote)
+                    self.price_changes.extend(cambios_lote)
+
+                await self.db.upsert_productos_validos(validos_batch)
+                self.valid_new_count += nuevos
+                self.valid_updated_count += actualizados
+
+            return len(validos_batch)
 
     async def paginate_query(
         self,
@@ -392,10 +496,10 @@ class DiaonlineScraperEngine:
         return saved_total
 
     async def get_category_tree(self) -> List[Dict[str, Any]]:
-        cache_path = Path(__file__).with_name("categories_tree.json")
-        if cache_path.exists():
+        cache_file = Path(__file__).with_name(f"categories_{self.scraper_id}.json")
+        if cache_file.exists():
             try:
-                return json.loads(cache_path.read_text(encoding="utf-8"))
+                return json.loads(cache_file.read_text(encoding="utf-8"))
             except Exception:
                 pass
         data, _ = await self.request_json("/api/catalog_system/pub/category/tree/3")
@@ -470,14 +574,119 @@ class DiaonlineScraperEngine:
             await self.paginate_query({**base_params, "O": "OrderByPriceASC"}, ctx)
             await self.paginate_query({**base_params, "O": "OrderByPriceDESC"}, ctx)
 
+    async def notificar_cambios_de_precio(self) -> None:
+        """Envía alertas de cambios de precio en bloques paginados para no superar límites de Telegram."""
+        if not self.price_changes:
+            return
+
+        # Ordenar por mayor variación absoluta (%) primero
+        ordenados = sorted(
+            self.price_changes,
+            key=lambda x: abs(float(x["variacion_pct"])),
+            reverse=True,
+        )
+
+        page_size = 20
+        total_paginas = (len(ordenados) + page_size - 1) // page_size
+
+        for page_idx in range(total_paginas):
+            bloque = ordenados[page_idx * page_size : (page_idx + 1) * page_size]
+            lineas = [
+                f"💸 <b>CAMBIOS DE PRECIO DETECTADOS - {escapar_html(self.scraper_name)}</b> "
+                f"({page_idx + 1}/{total_paginas})\n"
+            ]
+
+            for item in bloque:
+                es_aumento = item["diferencia"] > 0
+                icono = "📈" if es_aumento else "📉"
+                signo = "+" if es_aumento else ""
+                ean_txt = f" | EAN: <code>{escapar_html(item['ean'])}</code>" if item.get("ean") else ""
+                cat_txt = escapar_html(item.get("cat1") or "Sin categoría")
+                nombre_txt = escapar_html((item.get("nombre") or "")[:65])
+
+                lineas.append(
+                    f"{icono} <b>{signo}{item['variacion_pct']}%</b> | {nombre_txt}\n"
+                    f"   {formato_pesos(item['precio_anterior'])} → <b>{formato_pesos(item['precio_nuevo'])}</b> "
+                    f"({signo}{formato_pesos(item['diferencia'])}) | <i>{cat_txt}</i>{ean_txt}"
+                )
+
+            enviar_alerta("\n".join(lineas))
+            if page_idx + 1 < total_paginas:
+                await asyncio.sleep(1.2)
+
+    async def notificar_resumen_diario_categorias(self, dt_inicio_ar: datetime) -> None:
+        """Consulta historial_precios del día y envía resumen de aumentos agrupado por cat1."""
+        inicio_dia_ar = dt_inicio_ar.replace(hour=0, minute=0, second=0, microsecond=0)
+        inicio_dia_utc = inicio_dia_ar.astimezone(timezone.utc).isoformat()
+
+        cambios_hoy = await self.db.get_today_price_changes(inicio_dia_utc)
+        fecha_str = dt_inicio_ar.strftime("%d/%m/%Y")
+
+        if not cambios_hoy:
+            enviar_alerta(
+                f"📊 <b>RESUMEN DIARIO DE AUMENTOS POR CATEGORÍA</b>\n"
+                f"🏪 Tienda: <b>{escapar_html(self.scraper_name)}</b> ({fecha_str})\n\n"
+                f"✅ No se registraron variaciones de precio en el día de hoy."
+            )
+            return
+
+        stats_cat: Dict[str, Dict[str, Any]] = defaultdict(
+            lambda: {"aumentos": 0, "bajas": 0, "pcts_aumento": [], "max_aumento": 0.0}
+        )
+
+        total_aumentos = 0
+        total_bajas = 0
+        todos_pcts_aumento: List[float] = []
+
+        for c in cambios_hoy:
+            cat = (c.get("cat1") or "Sin categoría").strip()
+            pct = float(c.get("variacion_pct") or 0.0)
+            if c.get("tipo_cambio") == "AUMENTO":
+                stats_cat[cat]["aumentos"] += 1
+                stats_cat[cat]["pcts_aumento"].append(pct)
+                if pct > stats_cat[cat]["max_aumento"]:
+                    stats_cat[cat]["max_aumento"] = pct
+                total_aumentos += 1
+                todos_pcts_aumento.append(pct)
+            else:
+                stats_cat[cat]["bajas"] += 1
+                total_bajas += 1
+
+        # Ordenar categorías con más aumentos primero
+        categorias_ordenadas = sorted(
+            stats_cat.items(),
+            key=lambda kv: (kv[1]["aumentos"], kv[1]["max_aumento"]),
+            reverse=True,
+        )
+
+        prom_general = round(sum(todos_pcts_aumento) / len(todos_pcts_aumento), 2) if todos_pcts_aumento else 0.0
+
+        lineas = [
+            f"📊 <b>RESUMEN DIARIO DE AUMENTOS POR CATEGORÍA</b>",
+            f"🏪 <b>{escapar_html(self.scraper_name)}</b> | 📅 {fecha_str}",
+            f"📈 Total aumentos: <b>{total_aumentos}</b> (prom. <b>+{prom_general}%</b>) | 📉 Bajas: <b>{total_bajas}</b>\n",
+        ]
+
+        for cat, data in categorias_ordenadas:
+            if data["aumentos"] > 0:
+                prom_cat = round(sum(data["pcts_aumento"]) / len(data["pcts_aumento"]), 2)
+                bajas_str = f" | 📉 {data['bajas']} bajas" if data["bajas"] > 0 else ""
+                lineas.append(
+                    f"• <b>{escapar_html(cat)}</b>: <b>{data['aumentos']}</b> aumentos "
+                    f"(prom. <b>+{prom_cat}%</b>, máx. +{data['max_aumento']}%){bajas_str}"
+                )
+            elif data["bajas"] > 0:
+                lineas.append(f"• <b>{escapar_html(cat)}</b>: 0 aumentos | 📉 <b>{data['bajas']}</b> bajas")
+
+        enviar_alerta("\n".join(lineas))
+
     async def run(self, mode: str, categories_filter: List[str]) -> None:
         dt_inicio = ahora_ar()
         today_ar = dt_inicio.strftime("%Y-%m-%d")
-        scraper_id = f"diaonline_{mode}"
 
-        completed_paths, is_complete = await self.db.get_cycle_state(scraper_id, today_ar)
+        completed_paths, is_complete = await self.db.get_cycle_state(self.scraper_id, today_ar)
         if is_complete:
-            log.info(f"✅ Ciclo '{scraper_id}' para {today_ar} ya está completado. Saliendo.")
+            log.info(f"✅ Ciclo '{self.scraper_id}' para {today_ar} ya está completado. Saliendo.")
             return
 
         tree = await self.get_category_tree()
@@ -485,7 +694,7 @@ class DiaonlineScraperEngine:
             enviar_alerta(
                 f"🚨 <b>ERROR CRÍTICO - {escapar_html(self.scraper_name)}</b>\n"
                 f"🕒 {formato_hora(dt_inicio)}\n"
-                f"❌ No se pudo descargar el árbol de categorías de Diaonline."
+                f"❌ No se pudo descargar el árbol de categorías de {escapar_html(self.store_url)}."
             )
             return
 
@@ -501,10 +710,9 @@ class DiaonlineScraperEngine:
         pending = [leaf for leaf in leaves if leaf["path_ids"] not in completed_paths]
         ramas_procesadas_lote: List[str] = []
 
-        # --- NOTIFICACIÓN DE INICIO ---
         enviar_alerta(
             f"🚀 <b>INICIO SCRAPER: {escapar_html(self.scraper_name)}</b>\n"
-            f"⚙️ Modo: <code>{escapar_html(mode)}</code>\n"
+            f"🌐 Tienda: <code>{escapar_html(self.store_url)}</code>\n"
             f"🕒 Empezó: <b>{formato_hora(dt_inicio)}</b>\n"
             f"📂 Estado del día: <b>{len(completed_paths)}/{len(leaves)}</b> ramas listas ({len(pending)} pendientes)"
         )
@@ -518,17 +726,23 @@ class DiaonlineScraperEngine:
             await self.scrape_category_leaf(leaf)
             completed_paths.add(leaf["path_ids"])
             ramas_procesadas_lote.append(leaf["path_name"])
-            await self.db.save_cycle_state(scraper_id, today_ar, completed_paths, False)
+            await self.db.save_cycle_state(self.scraper_id, today_ar, completed_paths, False)
 
             await asyncio.sleep(random.uniform(0.5, 1.5))
 
         ciclo_terminado = len(completed_paths) >= len(leaves)
         if ciclo_terminado:
-            await self.db.save_cycle_state(scraper_id, today_ar, completed_paths, True)
+            await self.db.save_cycle_state(self.scraper_id, today_ar, completed_paths, True)
+
+        # 1. Notificar los cambios de precio individuales detectados en este lote
+        await self.notificar_cambios_de_precio()
 
         dt_fin = ahora_ar()
         duracion = formato_duracion(time.monotonic() - self.start_monotonic)
         porcentaje = round((len(completed_paths) / len(leaves)) * 100, 1) if leaves else 100.0
+
+        aumentos_lote = sum(1 for c in self.price_changes if c["diferencia"] > 0)
+        bajas_lote = sum(1 for c in self.price_changes if c["diferencia"] < 0)
 
         estado_texto = (
             "🎉 <b>¡CATÁLOGO DIARIO COMPLETADO AL 100%!</b>"
@@ -537,28 +751,35 @@ class DiaonlineScraperEngine:
         )
 
         alerta_errores = (
-            f"\n⚠️ Reintentos HTTP/Red en este lote: <b>{self.http_errors}</b>"
+            f"\n⚠️ Reintentos HTTP/Red: <b>{self.http_errors}</b>"
             if self.http_errors > 0
             else ""
         )
 
-        # --- NOTIFICACIÓN DE FIN ---
+        # 2. Notificar resumen de ejecución del lote
         enviar_alerta(
             f"🏁 <b>FIN LOTE: {escapar_html(self.scraper_name)}</b>\n"
             f"🕒 Inicio: {formato_hora(dt_inicio)}\n"
             f"🕓 Fin: <b>{formato_hora(dt_fin)}</b> (Duración: <b>{duracion}</b>)\n\n"
-            f"🆕 Registros nuevos: <b>{self.new_count}</b>\n"
-            f"🔄 Registros actualizados: <b>{self.updated_count}</b>\n"
-            f"📦 Total procesados en lote: <b>{self.total_saved}</b>\n"
-            f"📂 Ramas extraídas ahora: <b>{len(ramas_procesadas_lote)}</b>\n"
+            f"📚 <b>Base Completa (EAN):</b> {self.catalogo_saved_count} procesados ({self.sin_ean_count} sin EAN omitidos)\n"
+            f"✅ <b>Base Válidos (Stock+Precio):</b> {self.valid_new_count} nuevos | {self.valid_updated_count} actualizados\n"
+            f"💲 <b>Cambios de precio:</b> {len(self.price_changes)} (📈 {aumentos_lote} subas | 📉 {bajas_lote} bajas)\n"
             f"📊 Progreso hoy: <b>{len(completed_paths)}/{len(leaves)} ({porcentaje}%)</b>"
             f"{alerta_errores}\n\n"
             f"{estado_texto}"
         )
 
+        # 3. Si terminó el día al 100%, enviar el resumen diario de aumentos por categoría
+        if ciclo_terminado:
+            await asyncio.sleep(1.0)
+            await self.notificar_resumen_diario_categorias(dt_inicio)
+
 
 async def main() -> None:
-    scraper_name = os.getenv("SCRAPER_NAME", "Diaonline Argentina")
+    store_url = os.getenv("STORE_URL", "https://diaonline.supermercadosdia.com.ar").strip().rstrip("/")
+    scraper_id = os.getenv("SCRAPER_ID", "diaonline_full").strip()
+    scraper_name = os.getenv("SCRAPER_NAME", "Diaonline Argentina").strip()
+
     try:
         supabase_url = os.environ["SUPABASE_URL"]
         supabase_key = os.environ["SUPABASE_SERVICE_KEY"]
@@ -567,10 +788,10 @@ async def main() -> None:
         mode = os.getenv("SCRAPER_MODE", "full_catalog")
         categories_raw = os.getenv("CATEGORIES", "")
         categories_filter = [c.strip() for c in categories_raw.split(",") if c.strip()]
-        only_in_stock = os.getenv("ONLY_IN_STOCK", "true").lower() == "true"
         max_items = int(os.getenv("MAX_ITEMS") or "0")
         max_concurrency = max(1, min(int(os.getenv("MAX_CONCURRENCY") or "3"), 10))
         max_run_seconds = int(os.getenv("MAX_RUN_SECONDS") or "720")
+        min_price_change_pct = float(os.getenv("MIN_PRICE_CHANGE_PCT") or "0")
 
         semaphore = asyncio.Semaphore(max_concurrency)
 
@@ -578,17 +799,24 @@ async def main() -> None:
             AsyncSession(impersonate="chrome", timeout=45) as scraper_session,
             AsyncSession(timeout=30) as db_session,
         ):
-            db = SupabaseClient(session=db_session, url=supabase_url, key=supabase_key)
-            engine = DiaonlineScraperEngine(
+            db = SupabaseClient(
+                session=db_session,
+                url=supabase_url,
+                key=supabase_key,
+                store_url=store_url,
+            )
+            engine = VtexDualScraperEngine(
                 session=scraper_session,
                 db=db,
+                store_url=store_url,
+                scraper_id=scraper_id,
                 scraper_name=scraper_name,
                 proxy_url=proxy_url,
                 semaphore=semaphore,
                 max_concurrency=max_concurrency,
-                only_in_stock=only_in_stock,
                 max_items=max_items,
                 max_run_seconds=max_run_seconds,
+                min_price_change_pct=min_price_change_pct,
             )
             await engine.run(mode=mode, categories_filter=categories_filter)
 
@@ -600,6 +828,7 @@ async def main() -> None:
             f"<pre>{escapar_html(err_trace)}</pre>"
         )
         raise
+
 
 if __name__ == "__main__":
     asyncio.run(main())
