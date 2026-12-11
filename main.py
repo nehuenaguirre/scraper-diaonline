@@ -49,6 +49,25 @@ def formato_pesos(valor: float) -> str:
     entero = f"{valor:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
     return f"${entero}"
 
+def limpiar_y_validar_ean(raw_ean: Optional[str]) -> Optional[str]:
+    """Valida longitud GS1 (8, 12, 13 o 14 dígitos), descarta ceros de relleno y verifica el dígito de control."""
+    if not raw_ean:
+        return None
+    clean = re.sub(r"\s+", "", str(raw_ean).strip())
+    if not clean.isdigit() or len(clean) not in (8, 12, 13, 14):
+        return None
+    if clean.startswith("00000") or len(set(clean)) == 1:
+        return None
+
+    total = 0
+    for idx, ch in enumerate(reversed(clean[:-1]), start=1):
+        total += int(ch) * (3 if idx % 2 == 1 else 1)
+
+    digito_esperado = (10 - (total % 10)) % 10
+    if digito_esperado != int(clean[-1]):
+        return None
+
+    return clean
 
 def normalize_category_input(raw: str) -> str:
     clean = raw.strip()
@@ -419,13 +438,17 @@ class VtexDualScraperEngine:
                     continue
                 self.seen_product_ids.add(pid)
 
-                ean = (parsed.get("ean") or "").strip()
-                if ean:
-                    if ean not in self.seen_eans:
-                        self.seen_eans.add(ean)
-                        catalogo_by_ean[ean] = to_catalogo_row(parsed)
+                # --- AQUÍ VA LA VALIDACIÓN DE EAN ---
+                ean_valido = limpiar_y_validar_ean(parsed.get("ean"))
+                parsed["ean"] = ean_valido
+
+                if ean_valido:
+                    if ean_valido not in self.seen_eans:
+                        self.seen_eans.add(ean_valido)
+                        catalogo_by_ean[ean_valido] = to_catalogo_row(parsed)
                 else:
                     self.sin_ean_count += 1
+                # -------------------------------------
 
                 price = parsed.get("price")
                 if parsed.get("inStock") and price is not None and price > 0:
@@ -488,7 +511,7 @@ class VtexDualScraperEngine:
                 self.valid_updated_count += actualizados
 
             return len(validos_batch)
-
+        
     async def paginate_query(
         self,
         base_params: Dict[str, Any],
