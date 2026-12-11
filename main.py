@@ -25,6 +25,7 @@ log = logging.getLogger("vtex-scraper")
 
 PAGE_SIZE = 50
 VTEX_HARD_LIMIT = 2500
+SUPABASE_FREE_LIMIT_MB = 500.0
 AR_TZ = timezone(timedelta(hours=-3))
 
 
@@ -114,7 +115,6 @@ def find_matching_subtrees(
 
 
 def to_catalogo_row(parsed: Dict[str, Any]) -> Dict[str, Any]:
-    """Solo los 6 campos solicitados para la base completa."""
     return {
         "ean": parsed["ean"],
         "nombre": parsed["name"],
@@ -159,7 +159,7 @@ class SupabaseClient:
         self.headers = {
             "apikey": clean_key,
             "Content-Type": "application/json",
-            "User-Agent": "VtexScraper/2.0",
+            "User-Agent": "VtexScraper/2.1",
         }
         if clean_key.startswith("eyJ"):
             self.headers["Authorization"] = f"Bearer {clean_key}"
@@ -168,20 +168,44 @@ class SupabaseClient:
         if not payload:
             return
         headers = {**self.headers, "Prefer": prefer}
+        last_status = 0
+        last_body = ""
+
         for attempt in range(1, 4):
-            resp = await self.session.post(endpoint, headers=headers, json=payload)
-            if resp.status_code in (200, 201, 204):
-                return
-            log.warning(f"Supabase POST HTTP {resp.status_code} (intento {attempt}/3): {resp.text[:200]}")
+            try:
+                resp = await self.session.post(endpoint, headers=headers, json=payload)
+                last_status = resp.status_code
+                last_body = (resp.text or "")[:250]
+                if resp.status_code in (200, 201, 204):
+                    return
+                log.warning(f"Supabase POST HTTP {resp.status_code} (intento {attempt}/3): {last_body}")
+            except Exception as exc:
+                last_body = f"{type(exc).__name__}: {exc}"
+                log.warning(f"Supabase POST error de red (intento {attempt}/3): {last_body}")
+
             await asyncio.sleep(1.5 * attempt)
-        raise RuntimeError(f"Fallo persistente al escribir en Supabase ({endpoint}).")
+
+        raise RuntimeError(
+            f"Error en Supabase ({endpoint.split('/rest/v1/')[-1]}) -> HTTP {last_status}: {last_body}"
+        )
+
+    async def get_db_health(self) -> Optional[Dict[str, Any]]:
+        """Consulta el espacio usado en MB y total de filas llamando a get_db_health()."""
+        endpoint = f"{self.base_url}/rest/v1/rpc/get_db_health"
+        try:
+            resp = await self.session.post(endpoint, headers=self.headers, json={})
+            if resp.status_code == 200:
+                return resp.json()
+            log.warning(f"No se pudo leer salud de Supabase: HTTP {resp.status_code} -> {resp.text[:150]}")
+        except Exception as exc:
+            log.warning(f"Excepción leyendo salud de Supabase: {exc}")
+        return None
 
     async def upsert_catalogo_completo(self, rows: List[Dict[str, Any]]) -> None:
         endpoint = f"{self.base_url}/rest/v1/catalogo_completo?on_conflict=ean"
         await self._post_with_retry(endpoint, rows, prefer="resolution=merge-duplicates,return=minimal")
 
     async def get_existing_valid_prices(self, product_ids: List[str]) -> Dict[str, float]:
-        """Devuelve {product_id: price} de los productos que ya existen en productos_validos."""
         clean_ids = [re.sub(r"[^a-zA-Z0-9_-]", "", pid) for pid in product_ids if pid]
         if not clean_ids:
             return {}
@@ -201,6 +225,10 @@ class SupabaseClient:
                 for row in resp.json():
                     if row.get("price") is not None:
                         existing[str(row["product_id"])] = float(row["price"])
+            elif resp.status_code in (401, 402, 403, 500, 503):
+                raise RuntimeError(
+                    f"Error leyendo precios en Supabase -> HTTP {resp.status_code}: {resp.text[:200]}"
+                )
         return existing
 
     async def upsert_productos_validos(self, rows: List[Dict[str, Any]]) -> None:
@@ -234,6 +262,10 @@ class SupabaseClient:
             if data and data[0].get("cycle_date") == today_str:
                 row = data[0]
                 return set(row.get("completed_paths") or []), bool(row.get("is_complete"))
+        elif resp.status_code != 200:
+            raise RuntimeError(
+                f"No se pudo leer scraper_state en Supabase -> HTTP {resp.status_code}: {resp.text[:200]}"
+            )
 
         await self.save_cycle_state(scraper_id, today_str, set(), False)
         return set(), False
@@ -287,16 +319,14 @@ class VtexDualScraperEngine:
         self.seen_product_ids: Set[str] = set()
         self.seen_eans: Set[str] = set()
 
-        # Contadores base completa
         self.catalogo_saved_count = 0
         self.sin_ean_count = 0
-
-        # Contadores base válidos y precios
         self.valid_new_count = 0
         self.valid_updated_count = 0
         self.price_changes: List[Dict[str, Any]] = []
-        self.http_errors = 0
 
+        self.http_errors = 0
+        self.blocked_403_count = 0
         self.push_lock = asyncio.Lock()
 
     @property
@@ -339,6 +369,8 @@ class VtexDualScraperEngine:
 
                 if resp.status_code in (403, 429, 500, 502, 503, 504):
                     self.http_errors += 1
+                    if resp.status_code == 403:
+                        self.blocked_403_count += 1
                     if attempt < retries:
                         wait = min(2 ** attempt + random.uniform(0.3, 1.2), 15.0)
                         log.warning(
@@ -387,7 +419,6 @@ class VtexDualScraperEngine:
                     continue
                 self.seen_product_ids.add(pid)
 
-                # --- FLUJO 1: Base completa (todos los productos con EAN, sin importar stock/precio) ---
                 ean = (parsed.get("ean") or "").strip()
                 if ean:
                     if ean not in self.seen_eans:
@@ -396,19 +427,16 @@ class VtexDualScraperEngine:
                 else:
                     self.sin_ean_count += 1
 
-                # --- FLUJO 2: Base de válidos (únicamente con precio > 0 y en stock) ---
                 price = parsed.get("price")
                 if parsed.get("inStock") and price is not None and price > 0:
                     if self.max_items <= 0 or (self.total_valid_saved + len(validos_batch)) < self.max_items:
                         validos_batch.append(to_valido_row(parsed))
 
-            # Guardar Flujo 1 en catalogo_completo
             if catalogo_by_ean:
                 catalogo_rows = list(catalogo_by_ean.values())
                 await self.db.upsert_catalogo_completo(catalogo_rows)
                 self.catalogo_saved_count += len(catalogo_rows)
 
-            # Detectar cambios de precio y guardar Flujo 2 en productos_validos + historial_precios
             if validos_batch:
                 existing_prices = await self.db.get_existing_valid_prices(
                     [r["product_id"] for r in validos_batch]
@@ -432,23 +460,24 @@ class VtexDualScraperEngine:
                             diff = round(new_price - old_price, 2)
                             pct = round((diff / old_price) * 100.0, 2)
                             if abs(pct) >= self.min_price_change_pct:
-                                change_record = {
-                                    "store_url": self.store_url,
-                                    "product_id": pid,
-                                    "ean": row["ean"],
-                                    "nombre": row["nombre"],
-                                    "marca": row["marca"],
-                                    "cat1": row["cat1"],
-                                    "cat2": row["cat2"],
-                                    "cat3": row["cat3"],
-                                    "precio_anterior": old_price,
-                                    "precio_nuevo": new_price,
-                                    "diferencia": diff,
-                                    "variacion_pct": pct,
-                                    "tipo_cambio": "AUMENTO" if diff > 0 else "BAJA",
-                                    "fecha_cambio": ahora_iso,
-                                }
-                                cambios_lote.append(change_record)
+                                cambios_lote.append(
+                                    {
+                                        "store_url": self.store_url,
+                                        "product_id": pid,
+                                        "ean": row["ean"],
+                                        "nombre": row["nombre"],
+                                        "marca": row["marca"],
+                                        "cat1": row["cat1"],
+                                        "cat2": row["cat2"],
+                                        "cat3": row["cat3"],
+                                        "precio_anterior": old_price,
+                                        "precio_nuevo": new_price,
+                                        "diferencia": diff,
+                                        "variacion_pct": pct,
+                                        "tipo_cambio": "AUMENTO" if diff > 0 else "BAJA",
+                                        "fecha_cambio": ahora_iso,
+                                    }
+                                )
 
                 if cambios_lote:
                     await self.db.insert_historial_precios(cambios_lote)
@@ -575,11 +604,9 @@ class VtexDualScraperEngine:
             await self.paginate_query({**base_params, "O": "OrderByPriceDESC"}, ctx)
 
     async def notificar_cambios_de_precio(self) -> None:
-        """Envía alertas de cambios de precio en bloques paginados para no superar límites de Telegram."""
         if not self.price_changes:
             return
 
-        # Ordenar por mayor variación absoluta (%) primero
         ordenados = sorted(
             self.price_changes,
             key=lambda x: abs(float(x["variacion_pct"])),
@@ -612,10 +639,9 @@ class VtexDualScraperEngine:
 
             enviar_alerta("\n".join(lineas))
             if page_idx + 1 < total_paginas:
-                await asyncio.sleep(1.2)
+                await asyncio.sleep(1.5)
 
     async def notificar_resumen_diario_categorias(self, dt_inicio_ar: datetime) -> None:
-        """Consulta historial_precios del día y envía resumen de aumentos agrupado por cat1."""
         inicio_dia_ar = dt_inicio_ar.replace(hour=0, minute=0, second=0, microsecond=0)
         inicio_dia_utc = inicio_dia_ar.astimezone(timezone.utc).isoformat()
 
@@ -652,7 +678,6 @@ class VtexDualScraperEngine:
                 stats_cat[cat]["bajas"] += 1
                 total_bajas += 1
 
-        # Ordenar categorías con más aumentos primero
         categorias_ordenadas = sorted(
             stats_cat.items(),
             key=lambda kv: (kv[1]["aumentos"], kv[1]["max_aumento"]),
@@ -662,7 +687,7 @@ class VtexDualScraperEngine:
         prom_general = round(sum(todos_pcts_aumento) / len(todos_pcts_aumento), 2) if todos_pcts_aumento else 0.0
 
         lineas = [
-            f"📊 <b>RESUMEN DIARIO DE AUMENTOS POR CATEGORÍA</b>",
+            "📊 <b>RESUMEN DIARIO DE AUMENTOS POR CATEGORÍA</b>",
             f"🏪 <b>{escapar_html(self.scraper_name)}</b> | 📅 {fecha_str}",
             f"📈 Total aumentos: <b>{total_aumentos}</b> (prom. <b>+{prom_general}%</b>) | 📉 Bajas: <b>{total_bajas}</b>\n",
         ]
@@ -680,6 +705,40 @@ class VtexDualScraperEngine:
 
         enviar_alerta("\n".join(lineas))
 
+    async def evaluar_salud_sistema(self) -> str:
+        """Verifica espacio en Supabase y devuelve línea de estado + envía alerta si está cerca del límite."""
+        health = await self.db.get_db_health()
+        if not health:
+            return "🗄️ <b>Supabase:</b> No se pudo consultar tamaño de DB"
+
+        db_mb = float(health.get("db_mb") or 0.0)
+        pct_uso = round((db_mb / SUPABASE_FREE_LIMIT_MB) * 100.0, 1)
+        cat_rows = health.get("catalogo_rows", "?")
+        val_rows = health.get("validos_rows", "?")
+        hist_rows = health.get("historial_rows", "?")
+
+        if pct_uso >= 90.0:
+            enviar_alerta(
+                f"🚨 <b>ALERTA CRÍTICA DE ESPACIO EN SUPABASE ({pct_uso}%)</b>\n"
+                f"🗄️ Uso actual: <b>{db_mb} MB / {int(SUPABASE_FREE_LIMIT_MB)} MB</b>\n"
+                f"📚 Catálogo completo: {cat_rows} filas\n"
+                f"✅ Productos válidos: {val_rows} filas\n"
+                f"💲 Historial precios: {hist_rows} filas\n\n"
+                f"⚠️ <b>Acción requerida:</b> Supabase bloqueará escrituras al llegar a 500 MB. "
+                f"Descarga tus tablas o limpia registros antiguos de <code>historial_precios</code>."
+            )
+        elif pct_uso >= 75.0:
+            enviar_alerta(
+                f"⚠️ <b>ADVERTENCIA DE ESPACIO EN SUPABASE ({pct_uso}%)</b>\n"
+                f"🗄️ Uso actual: <b>{db_mb} MB / {int(SUPABASE_FREE_LIMIT_MB)} MB</b>\n"
+                f"💲 Historial precios: {hist_rows} filas | Válidos: {val_rows} filas"
+            )
+
+        return (
+            f"🗄️ <b>Supabase:</b> {db_mb} MB / {int(SUPABASE_FREE_LIMIT_MB)} MB ({pct_uso}%) | "
+            f"Maestros: {cat_rows} | Válidos: {val_rows}"
+        )
+
     async def run(self, mode: str, categories_filter: List[str]) -> None:
         dt_inicio = ahora_ar()
         today_ar = dt_inicio.strftime("%Y-%m-%d")
@@ -692,9 +751,10 @@ class VtexDualScraperEngine:
         tree = await self.get_category_tree()
         if not tree:
             enviar_alerta(
-                f"🚨 <b>ERROR CRÍTICO - {escapar_html(self.scraper_name)}</b>\n"
+                f"🚨 <b>FALLO EN ORIGEN (VTEX) - {escapar_html(self.scraper_name)}</b>\n"
                 f"🕒 {formato_hora(dt_inicio)}\n"
-                f"❌ No se pudo descargar el árbol de categorías de {escapar_html(self.store_url)}."
+                f"🌐 URL: <code>{escapar_html(self.store_url)}</code>\n"
+                f"❌ No se pudo descargar el árbol de categorías (posible bloqueo WAF/IP o caída de la tienda)."
             )
             return
 
@@ -707,8 +767,15 @@ class VtexDualScraperEngine:
         else:
             leaves = await self.gather_leaf_categories(tree)
 
+        if not leaves:
+            enviar_alerta(
+                f"⚠️ <b>ALERTA DE EXTRACCIÓN - {escapar_html(self.scraper_name)}</b>\n"
+                f"🕒 {formato_hora(dt_inicio)}\n"
+                f"❌ El árbol descargó pero todas las categorías devolvieron 0 productos (posible bloqueo 403 en búsqueda)."
+            )
+            return
+
         pending = [leaf for leaf in leaves if leaf["path_ids"] not in completed_paths]
-        ramas_procesadas_lote: List[str] = []
 
         enviar_alerta(
             f"🚀 <b>INICIO SCRAPER: {escapar_html(self.scraper_name)}</b>\n"
@@ -725,7 +792,6 @@ class VtexDualScraperEngine:
             log.info(f"[{idx}/{len(pending)}] Extrayendo '{leaf['path_name']}' (~{leaf['count']} ítems)...")
             await self.scrape_category_leaf(leaf)
             completed_paths.add(leaf["path_ids"])
-            ramas_procesadas_lote.append(leaf["path_name"])
             await self.db.save_cycle_state(self.scraper_id, today_ar, completed_paths, False)
 
             await asyncio.sleep(random.uniform(0.5, 1.5))
@@ -734,8 +800,8 @@ class VtexDualScraperEngine:
         if ciclo_terminado:
             await self.db.save_cycle_state(self.scraper_id, today_ar, completed_paths, True)
 
-        # 1. Notificar los cambios de precio individuales detectados en este lote
         await self.notificar_cambios_de_precio()
+        linea_salud_db = await self.evaluar_salud_sistema()
 
         dt_fin = ahora_ar()
         duracion = formato_duracion(time.monotonic() - self.start_monotonic)
@@ -750,26 +816,26 @@ class VtexDualScraperEngine:
             else f"⏳ <b>Lote pausado</b> (quedan {len(leaves) - len(completed_paths)} ramas para el próximo disparo)"
         )
 
-        alerta_errores = (
-            f"\n⚠️ Reintentos HTTP/Red: <b>{self.http_errors}</b>"
-            if self.http_errors > 0
-            else ""
-        )
+        alerta_errores = ""
+        if self.http_errors > 0:
+            alerta_errores = (
+                f"\n⚠️ <b>Red/WAF:</b> {self.http_errors} reintentos "
+                f"({self.blocked_403_count} bloqueos HTTP 403)"
+            )
 
-        # 2. Notificar resumen de ejecución del lote
         enviar_alerta(
             f"🏁 <b>FIN LOTE: {escapar_html(self.scraper_name)}</b>\n"
             f"🕒 Inicio: {formato_hora(dt_inicio)}\n"
             f"🕓 Fin: <b>{formato_hora(dt_fin)}</b> (Duración: <b>{duracion}</b>)\n\n"
-            f"📚 <b>Base Completa (EAN):</b> {self.catalogo_saved_count} procesados ({self.sin_ean_count} sin EAN omitidos)\n"
+            f"📚 <b>Base Completa (EAN):</b> {self.catalogo_saved_count} procesados ({self.sin_ean_count} sin EAN)\n"
             f"✅ <b>Base Válidos (Stock+Precio):</b> {self.valid_new_count} nuevos | {self.valid_updated_count} actualizados\n"
             f"💲 <b>Cambios de precio:</b> {len(self.price_changes)} (📈 {aumentos_lote} subas | 📉 {bajas_lote} bajas)\n"
-            f"📊 Progreso hoy: <b>{len(completed_paths)}/{len(leaves)} ({porcentaje}%)</b>"
+            f"📊 Progreso hoy: <b>{len(completed_paths)}/{len(leaves)} ({porcentaje}%)</b>\n"
+            f"{linea_salud_db}"
             f"{alerta_errores}\n\n"
             f"{estado_texto}"
         )
 
-        # 3. Si terminó el día al 100%, enviar el resumen diario de aumentos por categoría
         if ciclo_terminado:
             await asyncio.sleep(1.0)
             await self.notificar_resumen_diario_categorias(dt_inicio)
@@ -820,10 +886,11 @@ async def main() -> None:
             )
             await engine.run(mode=mode, categories_filter=categories_filter)
 
-    except Exception:
-        err_trace = traceback.format_exc()[-600:]
+    except Exception as exc:
+        err_trace = traceback.format_exc()[-700:]
+        origen = "SUPABASE / BASE DE DATOS" if "Supabase" in str(exc) else "EJECUCIÓN PYTHON"
         enviar_alerta(
-            f"💥 <b>CAÍDA INESPERADA - {escapar_html(scraper_name)}</b>\n"
+            f"💥 <b>FALLO EN {origen} - {escapar_html(scraper_name)}</b>\n"
             f"🕒 {formato_hora(ahora_ar())}\n"
             f"<pre>{escapar_html(err_trace)}</pre>"
         )
