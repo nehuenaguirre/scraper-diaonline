@@ -1,6 +1,7 @@
 import html
 import json
 import os
+import urllib.error
 import urllib.request
 
 
@@ -10,8 +11,8 @@ def escapar_html(texto: str) -> str:
 
 def enviar_alerta(mensaje: str) -> None:
     """Envía un mensaje HTML a Telegram leyendo credenciales desde variables de entorno."""
-    token = os.getenv("TELEGRAM_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    token = os.getenv("TELEGRAM_TOKEN", "").strip().strip('"').strip("'")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip().strip('"').strip("'")
 
     if not token or not chat_id:
         print("[TELEGRAM] Faltan TELEGRAM_TOKEN o TELEGRAM_CHAT_ID en el entorno.")
@@ -36,5 +37,8 @@ def enviar_alerta(mensaje: str) -> None:
         with urllib.request.urlopen(req, timeout=15) as resp:
             if resp.status != 200:
                 print(f"[TELEGRAM ERROR] HTTP {resp.status}")
+    except urllib.error.HTTPError as exc:
+        detalle = exc.read().decode("utf-8", errors="ignore")
+        print(f"[TELEGRAM HTTP {exc.code}] {detalle}")
     except Exception as exc:
         print(f"[TELEGRAM EXCEPCIÓN] {exc}")

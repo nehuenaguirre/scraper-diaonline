@@ -143,12 +143,16 @@ def to_db_row(parsed: Dict[str, Any]) -> Dict[str, Any]:
 class SupabaseClient:
     def __init__(self, session: AsyncSession, url: str, key: str) -> None:
         self.session = session
-        self.base_url = url.rstrip("/")
+        clean_key = key.strip()
+        self.base_url = url.strip().rstrip("/")
         self.headers = {
-            "apikey": key,
-            "Authorization": f"Bearer {key}",
+            "apikey": clean_key,
             "Content-Type": "application/json",
+            "User-Agent": "DiaonlineScraper/1.0",
         }
+        # Solo agregar Authorization Bearer si es una clave JWT legacy (eyJ...)
+        if clean_key.startswith("eyJ"):
+            self.headers["Authorization"] = f"Bearer {clean_key}"
 
     async def get_existing_product_ids(self, product_ids: List[str]) -> Set[str]:
         """Consulta cuáles product_id ya existen en Supabase para contar los nuevos con exactitud."""
@@ -570,10 +574,13 @@ async def main() -> None:
 
         semaphore = asyncio.Semaphore(max_concurrency)
 
-        async with AsyncSession(impersonate="chrome", timeout=45) as session:
-            db = SupabaseClient(session=session, url=supabase_url, key=supabase_key)
+        async with (
+            AsyncSession(impersonate="chrome", timeout=45) as scraper_session,
+            AsyncSession(timeout=30) as db_session,
+        ):
+            db = SupabaseClient(session=db_session, url=supabase_url, key=supabase_key)
             engine = DiaonlineScraperEngine(
-                session=session,
+                session=scraper_session,
                 db=db,
                 scraper_name=scraper_name,
                 proxy_url=proxy_url,
@@ -585,7 +592,7 @@ async def main() -> None:
             )
             await engine.run(mode=mode, categories_filter=categories_filter)
 
-    except Exception as exc:
+    except Exception:
         err_trace = traceback.format_exc()[-600:]
         enviar_alerta(
             f"💥 <b>CAÍDA INESPERADA - {escapar_html(scraper_name)}</b>\n"
@@ -593,7 +600,6 @@ async def main() -> None:
             f"<pre>{escapar_html(err_trace)}</pre>"
         )
         raise
-
 
 if __name__ == "__main__":
     asyncio.run(main())
