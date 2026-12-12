@@ -19,7 +19,7 @@ concurrency:
 jobs:
   scrape:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@v4
@@ -40,6 +40,6 @@ jobs:
           SCRAPER_MODE: ${{ github.event.inputs.mode || 'full_catalog' }}
           CATEGORIES: ${{ github.event.inputs.categories || '' }}
           MAX_CONCURRENCY: "3"
-          MAX_RUN_SECONDS: "900"
+          MAX_RUN_SECONDS: "720"
           MIN_PRICE_CHANGE_PCT: "0"
         run: python main.py
