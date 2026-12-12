@@ -13,7 +13,7 @@ on:
         default: ""
 
 concurrency:
-  group: supercoco-scraper
+  group: supertop-scraper
   cancel-in-progress: false
 
 jobs:
