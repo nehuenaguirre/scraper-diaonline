@@ -28,11 +28,11 @@ jobs:
           python-version: "3.11"
           cache: "pip"
       - run: pip install -r requirements.txt
-      - name: Run Supercoco scraper
+      - name: Run Supertop scraper
         env:
-          SCRAPER_NAME: "Supercoco"
-          SCRAPER_ID: "supercoco_full"
-          STORE_URL: "https://supercoco.com.ar/"
+          SCRAPER_NAME: "Supertop"
+          SCRAPER_ID: "supertop_full"
+          STORE_URL: "https://www.supertop.com.ar"
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
