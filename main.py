@@ -28,6 +28,220 @@ VTEX_HARD_LIMIT = 2500
 SUPABASE_FREE_LIMIT_MB = 500.0
 AR_TZ = timezone(timedelta(hours=-3))
 
+# =========================================================================
+# DICCIONARIO DE VARIANTES DE UNIDADES DE PRESENTACIÓN -> UNIDAD ESTÁNDAR
+# =========================================================================
+UNIDADES_PRESENTACION: Dict[str, str] = {
+    # Masa / Peso
+    "g": "g",
+    "gr": "g",
+    "grs": "g",
+    "grm": "g",
+    "grms": "g",
+    "gramo": "g",
+    "gramos": "g",
+    "kg": "kg",
+    "kgs": "kg",
+    "kilo": "kg",
+    "kilos": "kg",
+    "kilogramo": "kg",
+    "kilogramos": "kg",
+    "kl": "kg",
+    "kls": "kg",
+    "mg": "mg",
+    "mgs": "mg",
+    "miligramo": "mg",
+    "miligramos": "mg",
+    "oz": "oz",
+    "onza": "oz",
+    "onzas": "oz",
+    "lb": "lb",
+    "lbs": "lb",
+    "libra": "lb",
+    "libras": "lb",
+
+    # Volumen / Líquidos
+    "ml": "ml",
+    "mls": "ml",
+    "mililitro": "ml",
+    "mililitros": "ml",
+    "cc": "cc",
+    "cm3": "cc",
+    "cm³": "cc",
+    "l": "l",
+    "lt": "l",
+    "lts": "l",
+    "ltr": "l",
+    "ltrs": "l",
+    "litro": "l",
+    "litros": "l",
+    "gal": "gal",
+    "galon": "gal",
+    "galones": "gal",
+
+    # Unidades / Conteo / Formatos discretos
+    "un": "un",
+    "u": "un",
+    "ud": "un",
+    "uds": "un",
+    "uni": "un",
+    "unid": "un",
+    "unidad": "un",
+    "unidades": "un",
+    "pza": "pza",
+    "pzas": "pza",
+    "pieza": "pza",
+    "piezas": "pza",
+    "par": "par",
+    "pares": "par",
+    "sobre": "sobres",
+    "sobres": "sobres",
+    "saquito": "saquitos",
+    "saquitos": "saquitos",
+    "capsula": "capsulas",
+    "capsulas": "capsulas",
+    "cápsula": "capsulas",
+    "cápsulas": "capsulas",
+    "comprimido": "comprimidos",
+    "comprimidos": "comprimidos",
+    "comp": "comprimidos",
+    "tableta": "tabletas",
+    "tabletas": "tabletas",
+    "rollo": "rollos",
+    "rollos": "rollos",
+    "pano": "panos",
+    "panos": "panos",
+    "paño": "panos",
+    "paños": "panos",
+    "hoja": "hojas",
+    "hojas": "hojas",
+    "dosis": "dosis",
+    "lavado": "lavados",
+    "lavados": "lavados",
+
+    # Longitud / Dimensiones
+    "m": "m",
+    "mt": "m",
+    "mts": "m",
+    "metro": "m",
+    "metros": "m",
+    "cm": "cm",
+    "cms": "cm",
+    "centimetro": "cm",
+    "centimetros": "cm",
+    "centímetro": "cm",
+    "centímetros": "cm",
+    "mm": "mm",
+    "mms": "mm",
+    "milimetro": "mm",
+    "milimetros": "mm",
+    "milímetro": "mm",
+    "milímetros": "mm",
+    "pulg": "pulg",
+    "pulgada": "pulg",
+    "pulgadas": "pulg",
+}
+
+UNIDADES_FISICAS: Set[str] = {
+    "g", "kg", "mg", "oz", "lb", "ml", "cc", "l", "gal", "m", "cm", "mm", "pulg"
+}
+
+_UNIT_VARIANTS_SORTED = sorted(UNIDADES_PRESENTACION.keys(), key=len, reverse=True)
+_UNIT_PATTERN = "|".join(re.escape(u) for u in _UNIT_VARIANTS_SORTED)
+
+PRESENTACION_REGEX = re.compile(
+    rf"(?i)(?:(?<![a-zA-Z0-9áéíóúñ])|\d\s*[x×]\s*)(?:[x×]\s*)?(\d+(?:[.,]\d+)?)\s*({_UNIT_PATTERN})\.?(?=$|[\s\-\)\]/,;:+])"
+)
+
+
+def limpiar_nombre_producto(nombre: str) -> str:
+    """Limpia 'Sin Atributo', colas truncadas, sufijos técnicos VTEX y caracteres basura del nombre."""
+    if not nombre:
+        return ""
+    s = str(nombre).strip()
+
+    # 1. Normalizar apóstrofos mal codificados (Bell´s -> Bell's)
+    s = s.replace("´", "'").replace("`", "'")
+
+    # 2. Quitar guiones, puntos o símbolos al inicio (- Aceite...)
+    s = re.sub(r"^[\s\-\*\•\.\,\;\:\/]+", "", s)
+
+    # 3. Eliminar repeticiones de "Sin Atributo" y colas cortadas al final ("Sin Atr", "Sin A", "Sin")
+    s = re.sub(r"(?i)\bsin\s+atributos?\b", " ", s)
+    s = re.sub(r"(?i)\s+\bsin(?:\s+a(?:t(?:r(?:i(?:b(?:u(?:t(?:o(?:s)?)?)?)?)?)?)?)?)?\s*$", "", s)
+
+    # 4. Quitar sufijos técnicos de empaque/unidad VTEX (-paq-lt.-1, -bot-cc.-500, -pet-lt.-0.9, -aer-gr.-120)
+    pkg_units = (
+        r"(?:paq|pet|bot|lat|lata|aer|fco|caja|bolsa|sachet|doypack|pote|bidon|est|pack|"
+        r"un|u|lt|lts|ltr|ltrs|ml|cc|gr|grs|kg|g|l|m|cm|mm)"
+    )
+    s = re.sub(rf"(?i)(?:-{pkg_units}\.?)+-[0-9]+(?:[\.,][0-9]+)?\s*$", "", s)
+
+    # 5. Separar atributos pegados con guion detrás de medida (X500cc-extra Virgen-marcante -> X500cc extra Virgen marcante)
+    s = re.sub(
+        r"(?i)(\d\s*(?:ml|cc|gr|grs|kg|g|lt|lts|ltr|ltrs|l|un|u))((?:-[a-záéíóúñ\s]{2,})+)$",
+        lambda m: m.group(1) + m.group(2).replace("-", " "),
+        s,
+    )
+    s = re.sub(r"(?i)-(oliva|extra\s+virgen|marcante|suave|puro|clasico|light)\s*$", r" \1", s)
+
+    # 6. Quitar etiquetas de metadatos VTEX concatenadas ("Presentacion", "Agregados")
+    s = re.sub(r"(?i)\b(?:presentaci[oó]n|agregados)\b\s*\+?", " ", s)
+
+    # 7. Espaciado limpio en '+' y colapso de espacios dobles
+    s = re.sub(r"\s*\+\s*", " + ", s)
+    s = re.sub(r"\s{2,}", " ", s).strip()
+
+    # 8. Deduplicar palabras idénticas consecutivas ("Oliva Oliva" -> "Oliva")
+    s = re.sub(r"(?i)\b([a-záéíóúñü]{3,})\s+\1\b", r"\1", s)
+
+    # 9. Limpiar puntuación o guiones residuales al final
+    s = re.sub(r"[\s\-\+\,\;\:\/\.]+$", "", s).strip()
+
+    return s
+
+
+def _normalizar_numero_presentacion(raw_num: str) -> str:
+    num_str = raw_num.replace(",", ".").strip()
+    try:
+        val = float(num_str)
+        if val <= 0:
+            return ""
+        if val.is_integer():
+            return str(int(val))
+        return f"{val:g}"
+    except ValueError:
+        return ""
+
+
+def extraer_presentacion_unidad(nombre: str) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Extrae (presentacion, unidad) desde el nombre del producto.
+    Ej: 'Aceite De Girasol 90 Grs' -> ('90', 'g')
+    """
+    if not nombre:
+        return None, None
+
+    texto = re.sub(r"(?i)\bc\.c\.?", "cc", nombre)
+
+    matches: List[Tuple[str, str]] = []
+    for m in PRESENTACION_REGEX.finditer(texto):
+        num_clean = _normalizar_numero_presentacion(m.group(1))
+        raw_unit = m.group(2).lower().rstrip(".")
+        unit_clean = UNIDADES_PRESENTACION.get(raw_unit)
+        if num_clean and unit_clean:
+            matches.append((num_clean, unit_clean))
+
+    if not matches:
+        return None, None
+
+    # Priorizar unidades físicas (g, kg, ml, cc, l, etc.) sobre conteo de pack ("X 2 Un")
+    fisicas = [pair for pair in matches if pair[1] in UNIDADES_FISICAS]
+    if fisicas:
+        return fisicas[-1]
+
+    return matches[-1]
+
 
 def ahora_ar() -> datetime:
     return datetime.now(AR_TZ)
@@ -49,6 +263,7 @@ def formato_pesos(valor: float) -> str:
     entero = f"{valor:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
     return f"${entero}"
 
+
 def limpiar_y_validar_ean(raw_ean: Optional[str]) -> Optional[str]:
     """Valida longitud GS1 (8, 12, 13 o 14 dígitos), descarta ceros de relleno y verifica el dígito de control."""
     if not raw_ean:
@@ -68,6 +283,7 @@ def limpiar_y_validar_ean(raw_ean: Optional[str]) -> Optional[str]:
         return None
 
     return clean
+
 
 def normalize_category_input(raw: str) -> str:
     clean = raw.strip()
@@ -141,6 +357,8 @@ def to_catalogo_row(parsed: Dict[str, Any]) -> Dict[str, Any]:
         "cat1": parsed["categoryLevel1"],
         "cat2": parsed["categoryLevel2"],
         "cat3": parsed["categoryLevel3"],
+        "presentacion": parsed.get("presentacion"),
+        "unidad": parsed.get("unidad"),
     }
 
 
@@ -155,6 +373,8 @@ def to_valido_row(parsed: Dict[str, Any]) -> Dict[str, Any]:
         "cat1": parsed["categoryLevel1"],
         "cat2": parsed["categoryLevel2"],
         "cat3": parsed["categoryLevel3"],
+        "presentacion": parsed.get("presentacion"),
+        "unidad": parsed.get("unidad"),
         "price": parsed["price"],
         "list_price": parsed["listPrice"],
         "discount_percent": parsed["discountPercent"],
@@ -178,7 +398,7 @@ class SupabaseClient:
         self.headers = {
             "apikey": clean_key,
             "Content-Type": "application/json",
-            "User-Agent": "VtexScraper/2.1",
+            "User-Agent": "VtexScraper/2.2",
         }
         if clean_key.startswith("eyJ"):
             self.headers["Authorization"] = f"Bearer {clean_key}"
@@ -438,7 +658,14 @@ class VtexDualScraperEngine:
                     continue
                 self.seen_product_ids.add(pid)
 
-                # --- AQUÍ VA LA VALIDACIÓN DE EAN ---
+                # 1. Limpieza de nombre + extracción de presentación y unidad
+                nombre_limpio = limpiar_nombre_producto(parsed.get("name") or "")
+                parsed["name"] = nombre_limpio
+                presentacion, unidad = extraer_presentacion_unidad(nombre_limpio)
+                parsed["presentacion"] = presentacion
+                parsed["unidad"] = unidad
+
+                # 2. Validación de EAN GS1
                 ean_valido = limpiar_y_validar_ean(parsed.get("ean"))
                 parsed["ean"] = ean_valido
 
@@ -448,7 +675,6 @@ class VtexDualScraperEngine:
                         catalogo_by_ean[ean_valido] = to_catalogo_row(parsed)
                 else:
                     self.sin_ean_count += 1
-                # -------------------------------------
 
                 price = parsed.get("price")
                 if parsed.get("inStock") and price is not None and price > 0:
@@ -511,7 +737,7 @@ class VtexDualScraperEngine:
                 self.valid_updated_count += actualizados
 
             return len(validos_batch)
-        
+
     async def paginate_query(
         self,
         base_params: Dict[str, Any],
