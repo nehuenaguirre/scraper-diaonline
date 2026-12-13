@@ -1,1 +1,45 @@
+name: Comodin Scraper
 
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Modo (full_catalog o categories)"
+        required: false
+        default: "full_catalog"
+      categories:
+        description: "Slugs separados por coma"
+        required: false
+        default: ""
+
+concurrency:
+  group: comodin-scraper
+  cancel-in-progress: false
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - run: pip install -r requirements.txt
+      - name: Run Comodin scraper
+        env:
+          SCRAPER_NAME: "Comodin Argentina"
+          SCRAPER_ID: "comodin_full"
+          STORE_URL: "https://www.comodinencasa.com.ar/"
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SCRAPER_MODE: ${{ github.event.inputs.mode || 'full_catalog' }}
+          CATEGORIES: ${{ github.event.inputs.categories || '' }}
+          MAX_CONCURRENCY: "3"
+          MAX_RUN_SECONDS: "720"
+          MIN_PRICE_CHANGE_PCT: "0"
+        run: python main.py
